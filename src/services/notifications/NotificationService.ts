@@ -133,6 +133,15 @@ export class NotificationService {
         }
     }
 
+    private twilioReady = false;
+
+    /** Twilio only; safe to call per request (no new WhatsApp Web session). */
+    async ensureTwilio() {
+        if (this.twilioReady) return;
+        await this.twilioProvider.initialize();
+        this.twilioReady = true;
+    }
+
     async initialize() {
         if (process.env.NOTIFICATIONS_ENABLED === 'false') return;
         await this.twilioProvider.initialize();
