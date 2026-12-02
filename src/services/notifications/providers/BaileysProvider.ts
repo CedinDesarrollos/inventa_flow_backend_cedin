@@ -22,6 +22,7 @@ export class BaileysProvider implements IWhatsAppProvider {
     private qrCode: string | null = null;
     private status: 'connected' | 'connecting' | 'disconnected' | 'waiting_qr' = 'disconnected';
     private msgRetryCounterCache = new NodeCache();
+    private reconnectAttempts = 0;
 
     /**
      * Resolve LID to Phone Number using the internal Map
@@ -104,8 +105,10 @@ export class BaileysProvider implements IWhatsAppProvider {
         // 1. Cleanup "zombie" socket if exists
         if (this.sock) {
             try {
-                this.sock.end(undefined);
+                // Detach first so the old socket's 'close' event is ignored (see guard below).
+                const old = this.sock;
                 this.sock = null;
+                old.end(undefined);
             } catch (e) {
                 console.error('Error cleaning up existing socket:', e);
             }
@@ -115,7 +118,7 @@ export class BaileysProvider implements IWhatsAppProvider {
         // Use DB Auth
         const { state, saveCreds } = await usePrismaAuthState();
 
-        this.sock = makeWASocket({
+        const sock = makeWASocket({
             auth: state,
             printQRInTerminal: true,
             browser: ['InventaFlow', 'Chrome', '1.0.0'],
@@ -130,17 +133,22 @@ export class BaileysProvider implements IWhatsAppProvider {
             emitOwnEvents: true, // Explicitly enable processing of own messages (Mirroring)
             shouldIgnoreJid: (jid) => jid === 'status@broadcast' || jid.includes('status@broadcast'), // Ignore Status Updates to prevent backlog/decrypt errors
         });
+        this.sock = sock;
 
         // Listen for credentials update
         this.sock.ev.on('creds.update', saveCreds);
 
         // Connection update
         this.sock.ev.on('connection.update', async (update: Partial<ConnectionState>) => {
+            // Ending a replaced socket also emits 'close'; reacting to it spawned a second
+            // reconnect each time, an exponential storm that starved the DB pool (2026-12-01).
+            if (sock !== this.sock) return;
             const { connection, lastDisconnect, qr } = update;
 
             if (qr) {
                 this.status = 'waiting_qr';
                 this.qrCode = qr;
+                this.reconnectAttempts = 0; // reached WA; keep QR refreshing promptly
                 console.log('Scannable QR Code generated');
             }
 
@@ -161,9 +169,11 @@ export class BaileysProvider implements IWhatsAppProvider {
                     // Different backoff strategies
                     // 515 = Restart Required (Common, immediate retry)
                     // 408 = Timed Out (Common, immediate retry)
-                    const delay = (reason === DisconnectReason.restartRequired || reason === DisconnectReason.timedOut)
+                    // Repeated failures (e.g. 405) back off up to 5 min instead of hammering WA and the DB.
+                    this.reconnectAttempts++;
+                    const delay = reason === DisconnectReason.restartRequired && this.reconnectAttempts <= 1
                         ? 0
-                        : 2000; // 2s delay for others
+                        : Math.min(2000 * 2 ** (this.reconnectAttempts - 1), 300000);
 
                     console.log(`🔄 Reconnecting in ${delay}ms...`);
                     setTimeout(() => this.connectToWhatsApp(), delay);
@@ -176,6 +186,7 @@ export class BaileysProvider implements IWhatsAppProvider {
             } else if (connection === 'open') {
                 this.status = 'connected';
                 this.qrCode = null;
+                this.reconnectAttempts = 0;
                 console.log('Opened connection to WhatsApp!');
             }
         });

@@ -48,24 +48,24 @@ test('schedule layers: base per branch, particular days, OOO requests/approval a
  assert.equal((await slots(doc.id,'2026-11-16'))[0],'2026-11-16T08:00:00.000Z');
  // Ausencia: secretaría solicita (pendiente, sin efecto); el médico aprueba; citas quedan a reagendar.
  const patient=await prisma.patient.create({data:{firstName:'Syn',lastName:'Patient',identifier:'EXC-1'}});
- const appt=await prisma.appointment.create({data:{patientId:patient.id,doctorId:doc.id,branchId:cde.id,date:new Date('2026-11-23T15:00:00Z'),duration:30,type:'CONSULTATION',status:'SCHEDULED'}});
- await prisma.appointment.create({data:{patientId:patient.id,doctorId:doc.id,date:new Date('2026-11-23T09:00:00Z'),duration:30,type:'CONSULTATION',status:'SCHEDULED'}});
- const ooo={professionalId:p.id,dateFrom:'2026-11-23',dateTo:'2026-11-23',startTime:'13:00',endTime:'19:00',reason:'Congreso'};
+ const appt=await prisma.appointment.create({data:{patientId:patient.id,doctorId:doc.id,branchId:cde.id,date:new Date('2099-11-23T15:00:00Z'),duration:30,type:'CONSULTATION',status:'SCHEDULED'}});
+ await prisma.appointment.create({data:{patientId:patient.id,doctorId:doc.id,date:new Date('2099-11-23T09:00:00Z'),duration:30,type:'CONSULTATION',status:'SCHEDULED'}});
+ const ooo={professionalId:p.id,dateFrom:'2099-11-23',dateTo:'2099-11-23',startTime:'13:00',endTime:'19:00',reason:'Congreso'};
  const dry=await call(tS,'POST','/schedule-exceptions/ooo',{...ooo,dryRun:true});assert.equal(dry.body.status,'PENDING');assert.deepEqual(dry.body.affected.map(a=>a.id),[appt.id]);
  assert.equal((await call(tS,'GET','/schedule-exceptions?kind=OOO')).body.length,0);
  const req=await call(tS,'POST','/schedule-exceptions/ooo',ooo);assert.equal(req.status,201);assert.equal(req.body.exception.status,'PENDING');
- assert((await slots(doc.id,'2026-11-23')).includes('2026-11-23T16:00:00.000Z'));
+ assert((await slots(doc.id,'2099-11-23')).includes('2099-11-23T16:00:00.000Z'));
  assert.equal((await call(tA,'GET','/schedule-exceptions/to-reschedule')).body.length,0);
  assert.equal((await call(tS,'PATCH',`/schedule-exceptions/${req.body.exception.id}/review`,{approve:true})).status,403);
  const ok=await call(tD,'PATCH',`/schedule-exceptions/${req.body.exception.id}/review`,{approve:true});assert.equal(ok.status,200);assert.equal(ok.body.affected.length,1);
- s=await slots(doc.id,'2026-11-23');assert(s.includes('2026-11-23T08:00:00.000Z'));assert(!s.some(x=>x>='2026-11-23T13'));
+ s=await slots(doc.id,'2099-11-23');assert(s.includes('2099-11-23T08:00:00.000Z'));assert(!s.some(x=>x>='2099-11-23T13'));
  const list=(await call(tS,'GET','/schedule-exceptions/to-reschedule')).body;assert.deepEqual(list.map(a=>a.id),[appt.id]);assert.equal(list[0].absence.reason,'Congreso');assert.equal(list[0].patient.lastName,'Patient');
  assert.equal((await call(tS,'DELETE',`/schedule-exceptions/${req.body.exception.id}`)).status,403);
  // Ausencia de día completo creada por admin queda aprobada al instante.
- const full=await call(tA,'POST','/schedule-exceptions/ooo',{professionalId:p.id,dateFrom:'2026-11-30',dateTo:'2026-11-30'});assert.equal(full.body.exception.status,'APPROVED');
- assert.deepEqual(await slots(doc.id,'2026-11-30'),[]);
+ const full=await call(tA,'POST','/schedule-exceptions/ooo',{professionalId:p.id,dateFrom:'2099-11-30',dateTo:'2099-11-30'});assert.equal(full.body.exception.status,'APPROVED');
+ assert.deepEqual(await slots(doc.id,'2099-11-30'),[]);
  assert.equal((await call(tD,'DELETE',`/schedule-exceptions/${full.body.exception.id}`)).status,204);
- assert.equal((await slots(doc.id,'2026-11-30'))[0],'2026-11-30T08:00:00.000Z');
- assert.equal((await call(tA,'POST','/schedule-exceptions/ooo',{professionalId:p.id,dateFrom:'2026-11-30',dateTo:'2026-11-29'})).status,400);
+ assert.equal((await slots(doc.id,'2099-11-30'))[0],'2099-11-30T08:00:00.000Z');
+ assert.equal((await call(tA,'POST','/schedule-exceptions/ooo',{professionalId:p.id,dateFrom:'2099-11-30',dateTo:'2099-11-29'})).status,400);
  }finally{if(server)await new Promise(r=>server.close(r));if(prisma)await prisma.$disconnect();if(pool)await pool.end();if(created)await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);await admin.end();}
 });
