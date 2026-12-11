@@ -50,6 +50,14 @@ test('internal chat: 1 to 1 privacy, unread, 30-day window with history, announc
  const recent=(await call(tD,'GET',`/messages/${sec.id}`)).body;assert.equal(recent.messages.length,2);assert.equal(recent.hasOlder,true);
  const older=(await call(tD,'GET',`/messages/${sec.id}?before=${encodeURIComponent(recent.messages[0].createdAt)}`)).body;assert.deepEqual(older.messages.map(m=>m.content),['Mensaje viejo']);assert.equal(older.hasOlder,false);
  assert.equal((await call(tD,'GET',`/messages/${sec.id}?before=no-es-fecha`)).status,400);
+ // Historial con muchas filas en el mismo milisegundo: el cursor fecha+id no saltea ninguna.
+ const same=new Date(Date.now()-50*864e5);await prisma.internalMessage.createMany({data:Array.from({length:51},(_,i)=>({senderId:doc2.id,recipientId:sec.id,content:`igual ${i}`,createdAt:same,readAt:same}))});
+ const empty=(await call(tS,'GET',`/messages/${doc2.id}`)).body;assert.equal(empty.messages.length,0);assert.equal(empty.hasOlder,true);
+ const p1=(await call(tS,'GET',`/messages/${doc2.id}?before=${encodeURIComponent(new Date(Date.now()-30*864e5).toISOString())}`)).body;assert.equal(p1.messages.length,50);assert.equal(p1.hasOlder,true);
+ const p2=(await call(tS,'GET',`/messages/${doc2.id}?before=${encodeURIComponent(p1.messages[0].createdAt)}&beforeId=${p1.messages[0].id}`)).body;assert.equal(p2.messages.length,1);assert.equal(p2.hasOlder,false);
+ assert.equal(new Set([...p1.messages,...p2.messages].map(m=>m.content)).size,51);
+ // La lista de conversaciones toma el último mensaje por persona, sin depender del volumen.
+ const secConv=(await call(tS,'GET','/conversations')).body;assert.deepEqual(secConv.map(c=>c.user.id).sort(),[doc.id,doc2.id].sort());assert.equal(secConv[0].user.id,doc.id);
  // Comunicados: solo SECRETARY y ADMIN publican; todos reciben.
  assert.equal((await call(tD,'POST','/announcements',{content:'No'})).status,403);
  assert.equal((await call(tS,'POST','/announcements',{content:'Mañana abrimos 08:30'})).status,201);

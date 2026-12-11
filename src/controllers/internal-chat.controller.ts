@@ -15,6 +15,12 @@ const userBrief = { select: { id: true, fullName: true, role: true } };
 const patientBrief = { select: { id: true, firstName: true, lastName: true } };
 const content = z.string().trim().min(1, 'El mensaje está vacío').max(4000, 'El mensaje es demasiado largo');
 const before = z.string().datetime().transform(d => new Date(d)).optional();
+const beforeId = z.string().min(1).optional();
+const newestFirst = [{ createdAt: 'desc' as const }, { id: 'desc' as const }];
+
+/** Cursor estable (fecha + id): no salta filas con la misma fecha al paginar. */
+const olderThanCursor = (createdAt: Date, id?: string) =>
+    id ? { OR: [{ createdAt: { lt: createdAt } }, { createdAt, id: { lt: id } }] } : { createdAt: { lt: createdAt } };
 
 const fail = (res: Response, error: unknown, message: string) => {
     if (error instanceof z.ZodError) return res.status(400).json({ error: error.issues[0]?.message ?? 'Datos inválidos' });
@@ -40,24 +46,22 @@ export const listChatUsers = async (req: AuthRequest, res: Response) => {
 export const listConversations = async (req: AuthRequest, res: Response) => {
     try {
         const me = req.user!.userId;
-        // shortcut: arma la lista con los últimos 1000 mensajes; pasar a SQL agrupado si una persona supera ese volumen.
-        const recent = await prisma.internalMessage.findMany({
-            where: { OR: [{ senderId: me }, { recipientId: me }] },
-            orderBy: { createdAt: 'desc' },
-            take: 1000,
-            select: { id: true, senderId: true, recipientId: true, content: true, createdAt: true, patientId: true }
-        });
+        // Último mensaje con cada persona, sin límite de volumen.
+        const recent = await prisma.$queryRaw<{ other: string; senderId: string; content: string; createdAt: Date; patientId: string | null }[]>`
+            SELECT DISTINCT ON (other) other, sender_id AS "senderId", content, created_at AS "createdAt", patient_id AS "patientId"
+            FROM (
+                SELECT CASE WHEN sender_id = ${me} THEN recipient_id ELSE sender_id END AS other, id, sender_id, content, created_at, patient_id
+                FROM "inventa_clinical_app"."internal_messages"
+                WHERE sender_id = ${me} OR recipient_id = ${me}
+            ) t
+            ORDER BY other, created_at DESC, id DESC`;
         const unread = await prisma.internalMessage.groupBy({
             by: ['senderId'],
             where: { recipientId: me, readAt: null },
             _count: { _all: true }
         });
         const unreadBy = new Map(unread.map(u => [u.senderId, u._count._all]));
-        const last = new Map<string, (typeof recent)[number]>();
-        for (const m of recent) {
-            const other = m.senderId === me ? m.recipientId : m.senderId;
-            if (!last.has(other)) last.set(other, m);
-        }
+        const last = new Map(recent.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime()).map(m => [m.other, m]));
         const users = await prisma.user.findMany({ where: { id: { in: [...last.keys()] } }, select: { id: true, fullName: true, role: true, isActive: true } });
         const byId = new Map(users.map(u => [u.id, u]));
         res.json([...last.entries()].filter(([id]) => byId.has(id)).map(([id, m]) => ({
@@ -70,21 +74,23 @@ export const listConversations = async (req: AuthRequest, res: Response) => {
     }
 };
 
-/** Mensajes con una persona: los últimos 30 días, o 50 anteriores a `before` para cargar historial. */
+/** Mensajes con una persona: los últimos 30 días, o 50 anteriores al cursor `before` (+ `beforeId`) para cargar historial. */
 export const listMessages = async (req: AuthRequest, res: Response) => {
     try {
         const me = req.user!.userId;
         const other = String(req.params.userId);
         const olderThan = before.parse(req.query.before || undefined);
+        const olderThanId = olderThan ? beforeId.parse(req.query.beforeId || undefined) : undefined;
         const pair = { OR: [{ senderId: me, recipientId: other }, { senderId: other, recipientId: me }] };
         const rows = await prisma.internalMessage.findMany({
-            where: { ...pair, createdAt: olderThan ? { lt: olderThan } : { gte: cutoff() } },
-            orderBy: { createdAt: 'desc' },
+            where: { AND: [pair, olderThan ? olderThanCursor(olderThan, olderThanId) : { createdAt: { gte: cutoff() } }] },
+            orderBy: newestFirst,
             take: olderThan ? OLDER_PAGE : undefined,
             include: { patient: patientBrief }
         });
-        const oldest = rows[rows.length - 1]?.createdAt ?? olderThan ?? cutoff();
-        const hasOlder = !!(await prisma.internalMessage.findFirst({ where: { ...pair, createdAt: { lt: oldest } }, select: { id: true } }));
+        const last = rows[rows.length - 1];
+        const cursor = last ? olderThanCursor(last.createdAt, last.id) : olderThan ? olderThanCursor(olderThan, olderThanId) : olderThanCursor(cutoff());
+        const hasOlder = !!(await prisma.internalMessage.findFirst({ where: { AND: [pair, cursor] }, select: { id: true } }));
         res.json({ messages: rows.reverse(), hasOlder });
     } catch (error) {
         fail(res, error, 'Error al obtener mensajes');
@@ -148,14 +154,16 @@ export const listAnnouncements = async (req: AuthRequest, res: Response) => {
     try {
         const me = req.user!.userId;
         const olderThan = before.parse(req.query.before || undefined);
+        const olderThanId = olderThan ? beforeId.parse(req.query.beforeId || undefined) : undefined;
         const rows = await prisma.announcement.findMany({
-            where: { createdAt: olderThan ? { lt: olderThan } : { gte: cutoff() } },
-            orderBy: { createdAt: 'desc' },
+            where: olderThan ? olderThanCursor(olderThan, olderThanId) : { createdAt: { gte: cutoff() } },
+            orderBy: newestFirst,
             take: olderThan ? OLDER_PAGE : undefined,
             include: { author: userBrief, reads: { where: { userId: me }, select: { readAt: true } } }
         });
-        const oldest = rows[rows.length - 1]?.createdAt ?? olderThan ?? cutoff();
-        const hasOlder = !!(await prisma.announcement.findFirst({ where: { createdAt: { lt: oldest } }, select: { id: true } }));
+        const last = rows[rows.length - 1];
+        const cursor = last ? olderThanCursor(last.createdAt, last.id) : olderThan ? olderThanCursor(olderThan, olderThanId) : olderThanCursor(cutoff());
+        const hasOlder = !!(await prisma.announcement.findFirst({ where: cursor, select: { id: true } }));
         res.json({
             announcements: rows.map(({ reads, ...a }) => ({ ...a, read: a.authorId === me || reads.length > 0 })),
             hasOlder,
