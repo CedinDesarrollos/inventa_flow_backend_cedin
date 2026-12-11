@@ -39,6 +39,10 @@ model User {
   doctorTransactions    Transaction[]          @relation("TransactionDoctor")
   payments              Payment[]
   notificationAlerts    Notification[]
+  internalSent          InternalMessage[]      @relation("InternalMessageSender")
+  internalReceived      InternalMessage[]      @relation("InternalMessageRecipient")
+  announcements         Announcement[]
+  announcementReads     AnnouncementRead[]
 
   @@map("users")
   @@schema("inventa_clinical_app")
@@ -126,6 +130,7 @@ model Patient {
   insurance               Insurance?            @relation(fields: [insuranceId], references: [id])
   prescriptions           Prescription[]
   transactions            Transaction[]
+  internalMessages        InternalMessage[]
 
   @@map("patients")
   @@schema("inventa_clinical_app")
@@ -771,5 +776,50 @@ model Notification {
   user      User?    @relation(fields: [userId], references: [id])
   
   @@map("notifications")
+  @@schema("inventa_clinical_app")
+}
+
+// Chat interno entre usuarios (1 a 1). Separado de Conversation, que es WhatsApp con pacientes.
+model InternalMessage {
+  id          String    @id @default(uuid())
+  senderId    String    @map("sender_id")
+  recipientId String    @map("recipient_id")
+  content     String
+  patientId   String?   @map("patient_id")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  readAt      DateTime? @map("read_at")
+  sender      User      @relation("InternalMessageSender", fields: [senderId], references: [id], onDelete: Cascade)
+  recipient   User      @relation("InternalMessageRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
+  patient     Patient?  @relation(fields: [patientId], references: [id], onDelete: SetNull)
+
+  @@index([senderId, recipientId, createdAt])
+  @@index([recipientId, readAt])
+  @@map("internal_messages")
+  @@schema("inventa_clinical_app")
+}
+
+// Comunicados de secretaría/ADMIN que reciben todos los usuarios.
+model Announcement {
+  id        String             @id @default(uuid())
+  authorId  String             @map("author_id")
+  content   String
+  createdAt DateTime           @default(now()) @map("created_at")
+  author    User               @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  reads     AnnouncementRead[]
+
+  @@index([createdAt])
+  @@map("announcements")
+  @@schema("inventa_clinical_app")
+}
+
+model AnnouncementRead {
+  announcementId String       @map("announcement_id")
+  userId         String       @map("user_id")
+  readAt         DateTime     @default(now()) @map("read_at")
+  announcement   Announcement @relation(fields: [announcementId], references: [id], onDelete: Cascade)
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([announcementId, userId])
+  @@map("announcement_reads")
   @@schema("inventa_clinical_app")
 }

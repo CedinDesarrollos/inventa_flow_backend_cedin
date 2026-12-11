@@ -1,0 +1,194 @@
+import type { Response } from 'express';
+import { z } from 'zod';
+import { prisma } from '../lib/prisma';
+import type { AuthRequest } from '../middleware/auth.middleware';
+
+// Chat interno entre usuarios (1 a 1) y comunicados. Nadie, ni ADMIN, lee conversaciones ajenas:
+// toda consulta filtra por el usuario autenticado como emisor o receptor.
+
+export const VISIBLE_DAYS = 30;
+const OLDER_PAGE = 50;
+export const ANNOUNCEMENT_ROLES = ['SECRETARY', 'ADMIN'];
+
+const cutoff = () => new Date(Date.now() - VISIBLE_DAYS * 24 * 60 * 60 * 1000);
+const userBrief = { select: { id: true, fullName: true, role: true } };
+const patientBrief = { select: { id: true, firstName: true, lastName: true } };
+const content = z.string().trim().min(1, 'El mensaje está vacío').max(4000, 'El mensaje es demasiado largo');
+const before = z.string().datetime().transform(d => new Date(d)).optional();
+
+const fail = (res: Response, error: unknown, message: string) => {
+    if (error instanceof z.ZodError) return res.status(400).json({ error: error.issues[0]?.message ?? 'Datos inválidos' });
+    console.error(message, error);
+    return res.status(500).json({ error: message });
+};
+
+/** Usuarios activos a quienes se puede escribir. */
+export const listChatUsers = async (req: AuthRequest, res: Response) => {
+    try {
+        const users = await prisma.user.findMany({
+            where: { isActive: true, id: { not: req.user!.userId } },
+            select: { id: true, fullName: true, role: true },
+            orderBy: { fullName: 'asc' }
+        });
+        res.json(users);
+    } catch (error) {
+        fail(res, error, 'Error al obtener usuarios');
+    }
+};
+
+/** Una fila por persona con la que hay mensajes: último mensaje y no leídos. */
+export const listConversations = async (req: AuthRequest, res: Response) => {
+    try {
+        const me = req.user!.userId;
+        // shortcut: arma la lista con los últimos 1000 mensajes; pasar a SQL agrupado si una persona supera ese volumen.
+        const recent = await prisma.internalMessage.findMany({
+            where: { OR: [{ senderId: me }, { recipientId: me }] },
+            orderBy: { createdAt: 'desc' },
+            take: 1000,
+            select: { id: true, senderId: true, recipientId: true, content: true, createdAt: true, patientId: true }
+        });
+        const unread = await prisma.internalMessage.groupBy({
+            by: ['senderId'],
+            where: { recipientId: me, readAt: null },
+            _count: { _all: true }
+        });
+        const unreadBy = new Map(unread.map(u => [u.senderId, u._count._all]));
+        const last = new Map<string, (typeof recent)[number]>();
+        for (const m of recent) {
+            const other = m.senderId === me ? m.recipientId : m.senderId;
+            if (!last.has(other)) last.set(other, m);
+        }
+        const users = await prisma.user.findMany({ where: { id: { in: [...last.keys()] } }, select: { id: true, fullName: true, role: true, isActive: true } });
+        const byId = new Map(users.map(u => [u.id, u]));
+        res.json([...last.entries()].filter(([id]) => byId.has(id)).map(([id, m]) => ({
+            user: byId.get(id),
+            lastMessage: { content: m.content, createdAt: m.createdAt, fromMe: m.senderId === me, hasPatient: !!m.patientId },
+            unread: unreadBy.get(id) ?? 0
+        })));
+    } catch (error) {
+        fail(res, error, 'Error al obtener conversaciones');
+    }
+};
+
+/** Mensajes con una persona: los últimos 30 días, o 50 anteriores a `before` para cargar historial. */
+export const listMessages = async (req: AuthRequest, res: Response) => {
+    try {
+        const me = req.user!.userId;
+        const other = String(req.params.userId);
+        const olderThan = before.parse(req.query.before || undefined);
+        const pair = { OR: [{ senderId: me, recipientId: other }, { senderId: other, recipientId: me }] };
+        const rows = await prisma.internalMessage.findMany({
+            where: { ...pair, createdAt: olderThan ? { lt: olderThan } : { gte: cutoff() } },
+            orderBy: { createdAt: 'desc' },
+            take: olderThan ? OLDER_PAGE : undefined,
+            include: { patient: patientBrief }
+        });
+        const oldest = rows[rows.length - 1]?.createdAt ?? olderThan ?? cutoff();
+        const hasOlder = !!(await prisma.internalMessage.findFirst({ where: { ...pair, createdAt: { lt: oldest } }, select: { id: true } }));
+        res.json({ messages: rows.reverse(), hasOlder });
+    } catch (error) {
+        fail(res, error, 'Error al obtener mensajes');
+    }
+};
+
+export const sendMessage = async (req: AuthRequest, res: Response) => {
+    try {
+        const me = req.user!.userId;
+        const body = z.object({ recipientId: z.string().min(1), content, patientId: z.string().min(1).nullish() }).parse(req.body);
+        if (body.recipientId === me) return res.status(400).json({ error: 'No puede enviarse mensajes a sí mismo' });
+        const recipient = await prisma.user.findUnique({ where: { id: body.recipientId }, select: { isActive: true } });
+        if (!recipient?.isActive) return res.status(404).json({ error: 'Destinatario no encontrado' });
+        if (body.patientId && !(await prisma.patient.findUnique({ where: { id: body.patientId }, select: { id: true } }))) {
+            return res.status(404).json({ error: 'Paciente no encontrado' });
+        }
+        const message = await prisma.internalMessage.create({
+            data: { senderId: me, recipientId: body.recipientId, content: body.content, patientId: body.patientId ?? null },
+            include: { patient: patientBrief }
+        });
+        res.status(201).json(message);
+    } catch (error) {
+        fail(res, error, 'Error al enviar mensaje');
+    }
+};
+
+/** Marca como leídos los mensajes recibidos de una persona. */
+export const markConversationRead = async (req: AuthRequest, res: Response) => {
+    try {
+        const { count } = await prisma.internalMessage.updateMany({
+            where: { senderId: String(req.params.userId), recipientId: req.user!.userId, readAt: null },
+            data: { readAt: new Date() }
+        });
+        res.json({ updated: count });
+    } catch (error) {
+        fail(res, error, 'Error al marcar como leído');
+    }
+};
+
+const unreadAnnouncementsWhere = (me: string) => ({
+    createdAt: { gte: cutoff() },
+    authorId: { not: me },
+    reads: { none: { userId: me } }
+});
+
+/** Contador para el menú: mensajes sin leer y comunicados sin leer. */
+export const getUnread = async (req: AuthRequest, res: Response) => {
+    try {
+        const me = req.user!.userId;
+        const [messages, announcements] = await Promise.all([
+            prisma.internalMessage.count({ where: { recipientId: me, readAt: null } }),
+            prisma.announcement.count({ where: unreadAnnouncementsWhere(me) })
+        ]);
+        res.json({ messages, announcements, total: messages + announcements });
+    } catch (error) {
+        fail(res, error, 'Error al obtener no leídos');
+    }
+};
+
+export const listAnnouncements = async (req: AuthRequest, res: Response) => {
+    try {
+        const me = req.user!.userId;
+        const olderThan = before.parse(req.query.before || undefined);
+        const rows = await prisma.announcement.findMany({
+            where: { createdAt: olderThan ? { lt: olderThan } : { gte: cutoff() } },
+            orderBy: { createdAt: 'desc' },
+            take: olderThan ? OLDER_PAGE : undefined,
+            include: { author: userBrief, reads: { where: { userId: me }, select: { readAt: true } } }
+        });
+        const oldest = rows[rows.length - 1]?.createdAt ?? olderThan ?? cutoff();
+        const hasOlder = !!(await prisma.announcement.findFirst({ where: { createdAt: { lt: oldest } }, select: { id: true } }));
+        res.json({
+            announcements: rows.map(({ reads, ...a }) => ({ ...a, read: a.authorId === me || reads.length > 0 })),
+            hasOlder,
+            canPublish: ANNOUNCEMENT_ROLES.includes(req.user!.role)
+        });
+    } catch (error) {
+        fail(res, error, 'Error al obtener comunicados');
+    }
+};
+
+export const createAnnouncement = async (req: AuthRequest, res: Response) => {
+    try {
+        const body = z.object({ content }).parse(req.body);
+        const announcement = await prisma.announcement.create({
+            data: { authorId: req.user!.userId, content: body.content },
+            include: { author: userBrief }
+        });
+        res.status(201).json({ ...announcement, read: true });
+    } catch (error) {
+        fail(res, error, 'Error al publicar comunicado');
+    }
+};
+
+export const markAnnouncementsRead = async (req: AuthRequest, res: Response) => {
+    try {
+        const me = req.user!.userId;
+        const pending = await prisma.announcement.findMany({ where: unreadAnnouncementsWhere(me), select: { id: true } });
+        const { count } = await prisma.announcementRead.createMany({
+            data: pending.map(a => ({ announcementId: a.id, userId: me })),
+            skipDuplicates: true
+        });
+        res.json({ updated: count });
+    } catch (error) {
+        fail(res, error, 'Error al marcar comunicados');
+    }
+};
