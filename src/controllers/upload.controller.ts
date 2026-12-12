@@ -27,7 +27,7 @@ const storage = multer.diskStorage({
 });
 
 // File filter (Images, Docs, Audio, Video)
-const fileFilter = (req: Request, file: Express.Multer.File, cb: multer.FileFilterCallback) => {
+export const fileFilter = (req: Request, file: Express.Multer.File, cb: multer.FileFilterCallback) => {
     const allowedTypes = [
         'application/pdf',
         'application/msword',

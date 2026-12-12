@@ -788,6 +788,11 @@ model InternalMessage {
   patientId   String?   @map("patient_id")
   createdAt   DateTime  @default(now()) @map("created_at")
   readAt      DateTime? @map("read_at")
+  // Adjunto opcional: archivo en UPLOAD_DIR/internal-chat, solo descargable por emisor y receptor.
+  attachmentPath String? @map("attachment_path")
+  attachmentName String? @map("attachment_name")
+  attachmentType String? @map("attachment_type")
+  attachmentSize Int?    @map("attachment_size")
   sender      User      @relation("InternalMessageSender", fields: [senderId], references: [id], onDelete: Cascade)
   recipient   User      @relation("InternalMessageRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
   patient     Patient?  @relation(fields: [patientId], references: [id], onDelete: SetNull)

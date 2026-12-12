@@ -99,6 +99,8 @@ app.use(express.json({ limit: '50mb' }));
 const defaultUploadDir = path.join(__dirname, '../public/uploads');
 const uploadDir = process.env.UPLOAD_DIR || defaultUploadDir;
 
+// Los adjuntos del chat interno se descargan solo por /api/internal-chat/attachments (con permisos).
+app.use('/uploads/internal-chat', (_req, res) => { res.status(404).end(); });
 app.use('/uploads', express.static(uploadDir));
 
 // DEBUG: Log all requests
