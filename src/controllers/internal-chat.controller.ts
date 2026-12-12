@@ -28,7 +28,8 @@ const olderThanCursor = (createdAt: Date, id?: string) =>
     id ? { OR: [{ createdAt: { lt: createdAt } }, { createdAt, id: { lt: id } }] } : { createdAt: { lt: createdAt } };
 
 // Fuera del alcance de express.static: app.ts bloquea /uploads/internal-chat.
-export const ATTACHMENT_DIR = path.join(process.env.UPLOAD_DIR || path.join(__dirname, '../../public/uploads'), 'internal-chat');
+// Carpeta con punto: express.static ignora dotfiles aun con la URL codificada (%2e, %69...), así no hay acceso público.
+export const ATTACHMENT_DIR = path.join(process.env.UPLOAD_DIR || path.join(__dirname, '../../public/uploads'), '.internal-chat');
 fs.mkdirSync(ATTACHMENT_DIR, { recursive: true });
 export const chatUpload = multer({
     storage: multer.diskStorage({
@@ -168,7 +169,7 @@ export const downloadAttachment = async (req: AuthRequest, res: Response) => {
         });
         if (!message) return res.status(404).json({ error: 'Archivo no encontrado' });
         res.setHeader('Cache-Control', 'private, no-store');
-        res.download(path.join(ATTACHMENT_DIR, path.basename(message.attachmentPath!)), message.attachmentName ?? 'archivo', error => {
+        res.download(path.join(ATTACHMENT_DIR, path.basename(message.attachmentPath!)), message.attachmentName ?? 'archivo', { dotfiles: 'allow' }, error => {
             if (error && !res.headersSent) res.status(404).json({ error: 'Archivo no encontrado' });
         });
     } catch (error) {

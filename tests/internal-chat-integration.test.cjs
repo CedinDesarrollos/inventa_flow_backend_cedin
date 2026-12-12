@@ -66,8 +66,8 @@ test('internal chat: 1 to 1 privacy, unread, 30-day window with history, announc
  const att=await send(tS,{recipientId:doc.id,patientId:''},pdf);assert.equal(att.status,201);assert.equal(att.body.attachmentName,'estudio.pdf');assert.equal(att.body.content,'');
  const dl=await fetch(`${base}/attachments/${att.body.id}`,{headers:{Authorization:'Bearer '+tD}});assert.equal(dl.status,200);assert.equal(await dl.text(),pdf.data);assert.match(dl.headers.get('content-disposition'),/estudio\.pdf/);
  assert.equal((await fetch(`${base}/attachments/${att.body.id}`,{headers:{Authorization:'Bearer '+tA}})).status,404);
- assert.equal((await fetch(base.replace('/api/internal-chat','')+'/uploads/internal-chat/'+att.body.attachmentPath)).status,404);
- assert.equal((await send(tS,{recipientId:'nadie'},pdf)).status,404);assert.equal(fs.readdirSync(path.join(uploadDir,'internal-chat')).length,1);
+ for(const prefix of ['internal-chat','%69nternal-chat','.internal-chat','%2einternal-chat'])assert.equal((await fetch(base.replace('/api/internal-chat','')+'/uploads/'+prefix+'/'+att.body.attachmentPath)).status,404,prefix);
+ assert.equal((await send(tS,{recipientId:'nadie'},pdf)).status,404);assert.equal(fs.readdirSync(path.join(uploadDir,'.internal-chat')).length,1);
  assert.equal((await call(tD,'GET','/conversations')).body.find(c=>c.user.id===sec.id).lastMessage.attachmentName,'estudio.pdf');
  // Comunicados: solo SECRETARY y ADMIN publican; todos reciben.
  assert.equal((await call(tD,'POST','/announcements',{content:'No'})).status,403);
