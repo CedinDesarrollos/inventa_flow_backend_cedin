@@ -1,7 +1,12 @@
 import type { Response } from 'express';
+import crypto from 'crypto';
+import fs from 'fs';
+import multer from 'multer';
+import path from 'path';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma';
 import type { AuthRequest } from '../middleware/auth.middleware';
+import { fileFilter } from './upload.controller';
 
 // Chat interno entre usuarios (1 a 1) y comunicados. Nadie, ni ADMIN, lee conversaciones ajenas:
 // toda consulta filtra por el usuario autenticado como emisor o receptor.
@@ -21,6 +26,20 @@ const newestFirst = [{ createdAt: 'desc' as const }, { id: 'desc' as const }];
 /** Cursor estable (fecha + id): no salta filas con la misma fecha al paginar. */
 const olderThanCursor = (createdAt: Date, id?: string) =>
     id ? { OR: [{ createdAt: { lt: createdAt } }, { createdAt, id: { lt: id } }] } : { createdAt: { lt: createdAt } };
+
+// Fuera del alcance de express.static: app.ts bloquea /uploads/internal-chat.
+// Carpeta con punto: express.static ignora dotfiles aun con la URL codificada (%2e, %69...), así no hay acceso público.
+export const ATTACHMENT_DIR = path.join(process.env.UPLOAD_DIR || path.join(__dirname, '../../public/uploads'), '.internal-chat');
+fs.mkdirSync(ATTACHMENT_DIR, { recursive: true });
+export const chatUpload = multer({
+    storage: multer.diskStorage({
+        destination: ATTACHMENT_DIR,
+        filename: (_req, file, cb) => cb(null, crypto.randomUUID() + path.extname(file.originalname).toLowerCase())
+    }),
+    fileFilter,
+    limits: { fileSize: 20 * 1024 * 1024, files: 1 }
+});
+const optionalId = z.preprocess(v => (v === '' ? undefined : v), z.string().min(1).nullish());
 
 const fail = (res: Response, error: unknown, message: string) => {
     if (error instanceof z.ZodError) return res.status(400).json({ error: error.issues[0]?.message ?? 'Datos inválidos' });
@@ -47,10 +66,10 @@ export const listConversations = async (req: AuthRequest, res: Response) => {
     try {
         const me = req.user!.userId;
         // Último mensaje con cada persona, sin límite de volumen.
-        const recent = await prisma.$queryRaw<{ other: string; senderId: string; content: string; createdAt: Date; patientId: string | null }[]>`
-            SELECT DISTINCT ON (other) other, sender_id AS "senderId", content, created_at AS "createdAt", patient_id AS "patientId"
+        const recent = await prisma.$queryRaw<{ other: string; senderId: string; content: string; createdAt: Date; patientId: string | null; attachmentName: string | null }[]>`
+            SELECT DISTINCT ON (other) other, sender_id AS "senderId", content, created_at AS "createdAt", patient_id AS "patientId", attachment_name AS "attachmentName"
             FROM (
-                SELECT CASE WHEN sender_id = ${me} THEN recipient_id ELSE sender_id END AS other, id, sender_id, content, created_at, patient_id
+                SELECT CASE WHEN sender_id = ${me} THEN recipient_id ELSE sender_id END AS other, id, sender_id, content, created_at, patient_id, attachment_name
                 FROM "inventa_clinical_app"."internal_messages"
                 WHERE sender_id = ${me} OR recipient_id = ${me}
             ) t
@@ -66,7 +85,7 @@ export const listConversations = async (req: AuthRequest, res: Response) => {
         const byId = new Map(users.map(u => [u.id, u]));
         res.json([...last.entries()].filter(([id]) => byId.has(id)).map(([id, m]) => ({
             user: byId.get(id),
-            lastMessage: { content: m.content, createdAt: m.createdAt, fromMe: m.senderId === me, hasPatient: !!m.patientId },
+            lastMessage: { content: m.content, createdAt: m.createdAt, fromMe: m.senderId === me, hasPatient: !!m.patientId, attachmentName: m.attachmentName },
             unread: unreadBy.get(id) ?? 0
         })));
     } catch (error) {
@@ -100,20 +119,61 @@ export const listMessages = async (req: AuthRequest, res: Response) => {
 export const sendMessage = async (req: AuthRequest, res: Response) => {
     try {
         const me = req.user!.userId;
-        const body = z.object({ recipientId: z.string().min(1), content, patientId: z.string().min(1).nullish() }).parse(req.body);
-        if (body.recipientId === me) return res.status(400).json({ error: 'No puede enviarse mensajes a sí mismo' });
+        const file = req.file;
+        const body = z.object({
+            recipientId: z.string().min(1),
+            // Con adjunto el texto es opcional.
+            content: file ? z.string().trim().max(4000, 'El mensaje es demasiado largo').default('') : content,
+            patientId: optionalId
+        }).parse(req.body);
+        if (body.recipientId === me) return discard(res, file, 400, 'No puede enviarse mensajes a sí mismo');
         const recipient = await prisma.user.findUnique({ where: { id: body.recipientId }, select: { isActive: true } });
-        if (!recipient?.isActive) return res.status(404).json({ error: 'Destinatario no encontrado' });
+        if (!recipient?.isActive) return discard(res, file, 404, 'Destinatario no encontrado');
         if (body.patientId && !(await prisma.patient.findUnique({ where: { id: body.patientId }, select: { id: true } }))) {
-            return res.status(404).json({ error: 'Paciente no encontrado' });
+            return discard(res, file, 404, 'Paciente no encontrado');
         }
         const message = await prisma.internalMessage.create({
-            data: { senderId: me, recipientId: body.recipientId, content: body.content, patientId: body.patientId ?? null },
+            data: {
+                senderId: me,
+                recipientId: body.recipientId,
+                content: body.content,
+                patientId: body.patientId ?? null,
+                ...(file && {
+                    attachmentPath: file.filename,
+                    attachmentName: file.originalname,
+                    attachmentType: file.mimetype,
+                    attachmentSize: file.size
+                })
+            },
             include: { patient: patientBrief }
         });
         res.status(201).json(message);
     } catch (error) {
+        if (req.file) fs.promises.unlink(req.file.path).catch(() => {});
         fail(res, error, 'Error al enviar mensaje');
+    }
+};
+
+const discard = (res: Response, file: Express.Multer.File | undefined, status: number, error: string) => {
+    if (file) fs.promises.unlink(file.path).catch(() => {});
+    return res.status(status).json({ error });
+};
+
+/** Descarga de un adjunto: solo para quien lo envió o lo recibió. */
+export const downloadAttachment = async (req: AuthRequest, res: Response) => {
+    try {
+        const me = req.user!.userId;
+        const message = await prisma.internalMessage.findFirst({
+            where: { id: String(req.params.messageId), OR: [{ senderId: me }, { recipientId: me }], attachmentPath: { not: null } },
+            select: { attachmentPath: true, attachmentName: true }
+        });
+        if (!message) return res.status(404).json({ error: 'Archivo no encontrado' });
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.download(path.join(ATTACHMENT_DIR, path.basename(message.attachmentPath!)), message.attachmentName ?? 'archivo', { dotfiles: 'allow' }, error => {
+            if (error && !res.headersSent) res.status(404).json({ error: 'Archivo no encontrado' });
+        });
+    } catch (error) {
+        fail(res, error, 'Error al descargar archivo');
     }
 };
 
